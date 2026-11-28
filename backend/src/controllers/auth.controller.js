@@ -90,7 +90,27 @@ const loginUserController = async (req, res) => {
     }
 };
 
+const getMeController = async (req, res) => {
+    if (!req.user) {
+        return res.status(401).json({ message: "Unauthorized" });
+    }
+    res.status(200).json({
+        user: {
+            _id: req.user._id,
+            email: req.user.email,
+            fullName: req.user.fullName
+        }
+    });
+};
+
+const logoutController = async (req, res) => {
+    res.clearCookie("token");
+    res.status(200).json({ message: "Logged out successfully" });
+};
+
 module.exports = {
     registerUserController,
-    loginUserController
+    loginUserController,
+    getMeController,
+    logoutController
 };

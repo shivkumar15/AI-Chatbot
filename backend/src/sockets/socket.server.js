@@ -2,8 +2,10 @@ const {Server}  = require("socket.io")
 const cookie = require("cookie")
 const jwt = require("jsonwebtoken")
 const userModel = require("../models/user.model")
-const {generateResponse} = require("../services/ai.service")
+const {generateResponse, generateVector} = require("../services/ai.service")
 const messageModel = require("../models/message.model")
+const {createMemory,queryMemory} = require("../services/vector.service")
+
 const initSocketServer = (httpServer)=>{
 
     const io = new Server(httpServer,{})
@@ -34,43 +36,83 @@ const initSocketServer = (httpServer)=>{
         // console.log("New socket connection :",socket.id)
 
         socket.on("ai-message",async(messagePayload)=>{
-            // console.log(messagePayload)
+            try {
+                const [userMessage, vectors] = await Promise.all([
+                    messageModel.create({
+                        chat:messagePayload.chat,
+                        user:socket.user._id,
+                        content:messagePayload.content,
+                        role:"user"
+                    }),
+                    generateVector(messagePayload.content)
+                ])
+                console.log("generated vectors : ", vectors)
 
-            await messageModel.create({
-                chat:messagePayload.chat,
-                user:socket.user._id,
-                content:messagePayload.content,
-                role:"user"
-            })
+                const [memory, chatHistory] = await Promise.all([
+                    queryMemory({
+                        queryVector: vectors,
+                        limit: 3,
+                        metadata: {
+                            user: socket.user._id.toString()
+                        }
+                    }),
+                    messageModel.find({
+                        chat:messagePayload.chat
+                    }).sort({createdAt:-1}).limit(20).lean()
+                ])
 
-            const chatHistory = await messageModel.find({
-                chat:messagePayload.chat
-            })
+                await createMemory({
+                    vectors,
+                    messageId: userMessage._id.toString(),
+                    metadata:{
+                        chat: String(messagePayload.chat),
+                        user: socket.user._id.toString(),
+                        text: messagePayload.content
+                    }
+                })
 
-            const response = await generateResponse(chatHistory.map((item) => ({
-                type: item.role === "user" ? "user_input" : "model_output",
-                content: [{ type: "text", text: item.content }],
-                })))
+                const stm = chatHistory.reverse().map((item) => ({
+                    type: item.role === "user" ? "user_input" : "model_output",
+                    content: [{ type: "text", text: item.content }],
+                }))
 
-            await messageModel.create({
-                chat:messagePayload.chat,
-                user:socket.user._id,
-                content:response,
-                role:"model"
-            })
+                const ltm = memory.length ? [{
+                    type: "user_input",
+                    content: [{
+                        type: "text",
+                        text: `these are some previous messages from the chat, use them to generate a response\n${memory.map(item => item.metadata?.text).filter(Boolean).join("\n")}`
+                    }]
+                }] : []
 
-           
+                const response = await generateResponse([...ltm, ...stm])
 
-            // console.log(chatHistory.map((item)=>{return{
-            //     role:item.role,
-            //     parts: [{ text: item.content }],
-            // }}))    chatHistory.parts[0].text
+                const responseMessage = await messageModel.create({
+                    chat:messagePayload.chat,
+                    user:socket.user._id,
+                    content:response,
+                    role:"model"
+                })
 
-           
-            socket.emit("ai-response",{
-                content:response,
-                chat:messagePayload.chat
-            })
+                const responseVectors = await generateVector(response)
+
+                await createMemory({
+                    vectors: responseVectors,
+                    messageId: responseMessage._id.toString(),
+                    metadata:{
+                        chat: String(messagePayload.chat),
+                        user: socket.user._id.toString(),
+                        text: response
+                    }
+                })
+
+                socket.emit("ai-response",{
+                    content:response,
+                    chat:messagePayload.chat
+                })
+            } catch (err) {
+                console.error("ai-message error:", err);
+                socket.emit("ai-error", { message: err.message });
+            }
         })
     })
 }
